@@ -1,0 +1,267 @@
+import logging
+import re
+from datetime import datetime
+from typing import Final
+
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    ConversationHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
+)
+
+# =========================
+# CONFIGURA ESTO
+# =========================
+BOT_TOKEN: Final[str] = "PEGA_AQUI_TU_TOKEN"
+GROUP_CHAT_ID: Final[int] = -1001234567890  # PON AQUI EL CHAT ID DEL GRUPO INTERNO
+
+# Productos (botones)
+PRODUCTS = [
+    ("Pegante Tipo A", "PROD_A"),
+    ("Pegante Tipo B", "PROD_B"),
+    ("Pegante Premium", "PROD_P"),
+]
+
+# =========================
+# LOGGING
+# =========================
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+
+# =========================
+# ESTADOS DE CONVERSACIÓN
+# =========================
+(
+    NAME,
+    CITY,
+    ADDRESS,
+    PRODUCT,
+    QTY,
+    DATE,
+    CONFIRM,
+) = range(7)
+
+# =========================
+# HELPERS
+# =========================
+def _clean_text(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip()
+
+def _product_label(code: str) -> str:
+    return {
+        "PROD_A": "Pegante Tipo A",
+        "PROD_B": "Pegante Tipo B",
+        "PROD_P": "Pegante Premium",
+    }.get(code, code)
+
+def _build_summary(data: dict) -> str:
+    return (
+        "📦 <b>RESUMEN DEL PEDIDO</b>\n\n"
+        f"👤 <b>Vendedor:</b> {data.get('name','')}\n"
+        f"📍 <b>Ciudad/Zona:</b> {data.get('city','')}\n"
+        f"🏠 <b>Dirección de entrega:</b> {data.get('address','')}\n"
+        f"🧪 <b>Producto:</b> {_product_label(data.get('product',''))}\n"
+        f"🔢 <b>Cantidad:</b> {data.get('qty','')}\n"
+        f"📅 <b>Fecha requerida:</b> {data.get('date','')}\n"
+    )
+
+def _confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Confirmar", callback_data="CONFIRM_YES")],
+        [InlineKeyboardButton("❌ Cancelar", callback_data="CONFIRM_NO")],
+    ])
+
+def _product_keyboard() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(label, callback_data=code)] for (label, code) in PRODUCTS]
+    return InlineKeyboardMarkup(rows)
+
+# =========================
+# HANDLERS
+# =========================
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🧾 Nuevo pedido", callback_data="NEW_ORDER")],
+    ])
+    await update.message.reply_text(
+        "👋 Bienvenido.\n\nPresiona <b>Nuevo pedido</b> para comenzar.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=keyboard,
+    )
+
+async def new_order_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+
+    context.user_data.clear()
+    await query.message.reply_text("👤 ¿Cuál es tu nombre (vendedor)?")
+    return NAME
+
+async def get_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    name = _clean_text(update.message.text)
+    if len(name) < 2:
+        await update.message.reply_text("Por favor escribe un nombre válido.")
+        return NAME
+
+    context.user_data["name"] = name
+    await update.message.reply_text("📍 Ciudad o zona:")
+    return CITY
+
+async def get_city(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    city = _clean_text(update.message.text)
+    if len(city) < 2:
+        await update.message.reply_text("Por favor escribe una ciudad/zona válida.")
+        return CITY
+
+    context.user_data["city"] = city
+    await update.message.reply_text("🏠 Dirección de entrega (calle, #, referencia):")
+    return ADDRESS
+
+async def get_address(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    address = _clean_text(update.message.text)
+    if len(address) < 5:
+        await update.message.reply_text("Por favor escribe una dirección más completa.")
+        return ADDRESS
+
+    context.user_data["address"] = address
+    await update.message.reply_text("🧪 Selecciona el producto:", reply_markup=_product_keyboard())
+    return PRODUCT
+
+async def pick_product(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+
+    code = query.data
+    if code not in {"PROD_A", "PROD_B", "PROD_P"}:
+        await query.message.reply_text("Producto inválido. Intenta de nuevo.")
+        return PRODUCT
+
+    context.user_data["product"] = code
+    await query.message.reply_text("🔢 Cantidad (solo número, por ejemplo 10):")
+    return QTY
+
+async def get_qty(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    raw = _clean_text(update.message.text)
+    if not raw.isdigit():
+        await update.message.reply_text("Por favor escribe solo un número (ej: 10).")
+        return QTY
+
+    qty = int(raw)
+    if qty <= 0 or qty > 100000:
+        await update.message.reply_text("Cantidad inválida. Intenta de nuevo.")
+        return QTY
+
+    context.user_data["qty"] = qty
+    await update.message.reply_text("📅 Fecha requerida de entrega (ej: 25/01/2026):")
+    return DATE
+
+async def get_date(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    date_text = _clean_text(update.message.text)
+    # Validación suave (acepta varios formatos), solo aseguramos que no esté vacío
+    if len(date_text) < 4:
+        await update.message.reply_text("Fecha inválida. Intenta de nuevo (ej: 25/01/2026).")
+        return DATE
+
+    context.user_data["date"] = date_text
+
+    summary = _build_summary(context.user_data)
+    await update.message.reply_text(
+        summary + "\n¿Confirmar pedido?",
+        parse_mode=ParseMode.HTML,
+        reply_markup=_confirm_keyboard(),
+    )
+    return CONFIRM
+
+async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+
+    if query.data == "CONFIRM_NO":
+        await query.message.reply_text("❌ Pedido cancelado. Si quieres, presiona /start para comenzar de nuevo.")
+        context.user_data.clear()
+        return ConversationHandler.END
+
+    if query.data != "CONFIRM_YES":
+        await query.message.reply_text("Opción inválida.")
+        return CONFIRM
+
+    # Construir mensaje para empresa
+    data = context.user_data.copy()
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    # Info del usuario Telegram (para rastrear)
+    tg_user = query.from_user
+    tg_tag = f"@{tg_user.username}" if tg_user.username else f"{tg_user.first_name or ''} {tg_user.last_name or ''}".strip()
+    tg_id = tg_user.id
+
+    msg_to_company = (
+        "📥 <b>NUEVO PEDIDO</b>\n"
+        f"🕒 <b>Hora:</b> {now}\n"
+        f"🆔 <b>Telegram:</b> {tg_tag} (id: {tg_id})\n\n"
+        + _build_summary(data)
+    )
+
+    # Enviar al grupo interno
+    await context.bot.send_message(
+        chat_id=GROUP_CHAT_ID,
+        text=msg_to_company,
+        parse_mode=ParseMode.HTML,
+    )
+
+    # Confirmación al vendedor
+    await query.message.reply_text(
+        "✅ Pedido realizado con éxito.\nLa empresa ha recibido tu solicitud.",
+        parse_mode=ParseMode.HTML,
+    )
+
+    context.user_data.clear()
+    return ConversationHandler.END
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.clear()
+    await update.message.reply_text("Proceso cancelado. Escribe /start para iniciar de nuevo.")
+    return ConversationHandler.END
+
+def main() -> None:
+    if BOT_TOKEN == "PEGA_AQUI_TU_TOKEN":
+        raise RuntimeError("Configura BOT_TOKEN en el archivo bot_pedidos.py")
+    if not isinstance(GROUP_CHAT_ID, int) or GROUP_CHAT_ID == -1001234567890:
+        raise RuntimeError("Configura GROUP_CHAT_ID (chat id del grupo interno) en bot_pedidos.py")
+
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(new_order_button, pattern="^NEW_ORDER$")],
+        states={
+            NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_name)],
+            CITY: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_city)],
+            ADDRESS: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_address)],
+            PRODUCT: [CallbackQueryHandler(pick_product, pattern="^(PROD_A|PROD_B|PROD_P)$")],
+            QTY: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_qty)],
+            DATE: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_date)],
+            CONFIRM: [CallbackQueryHandler(confirm, pattern="^CONFIRM_(YES|NO)$")],
+        },
+        fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start)],
+        allow_reentry=True,
+    )
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(conv)
+
+    logger.info("Bot corriendo... Ctrl+C para detener.")
+    app.run_polling(close_loop=False)
+
+if __name__ == "__main__":
+    main()
